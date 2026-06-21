@@ -1,0 +1,269 @@
+@page "/settings"
+@rendermode InteractiveServer
+@inject AppConfigService Config
+@inject IDbContextFactory<AppDbContext> DbFactory
+@using System.Text.Json
+@using Microsoft.EntityFrameworkCore
+@using VideoFileMonitor.Data
+@using VideoFileMonitor.Data.Models
+@using VideoFileMonitor.Services
+
+<PageTitle>Settings — Video File Monitor</PageTitle>
+
+<h1 class="page-heading">Settings</h1>
+<p class="page-sub">Changes take effect immediately on save</p>
+
+<div class="settings-form">
+    <!-- Monitored Folders -->
+    <div class="form-group">
+        <label>Monitored Folders</label>
+        @if (_monitoredFolders.Count > 0)
+        {
+            <div class="folder-list">
+                @foreach (string folder in _monitoredFolders)
+                {
+                    <div class="folder-row">
+                        <span class="folder-path">@folder</span>
+                        <button class="btn-remove" @onclick="() => RemoveFolder(folder)">Remove</button>
+                    </div>
+                }
+            </div>
+        }
+        <div class="add-row">
+            <input class="mock-input @(_folderInputError is not null ? "input-error" : string.Empty)"
+                   type="text"
+                   placeholder="C:\Path\To\Watch"
+                   @bind="_folderInput"
+                   @bind:event="oninput"
+                   @onkeydown="OnFolderKeyDown" />
+            <button class="btn-add"
+                    disabled="@(_folderInputError is not null || string.IsNullOrWhiteSpace(_folderInput))"
+                    @onclick="AddFolder">+ Add</button>
+        </div>
+        @if (_folderInputError is not null)
+        {
+            <div class="field-error">✖ @_folderInputError</div>
+        }
+    </div>
+
+    <!-- Destination Folder -->
+    <div class="form-group">
+        <label>Destination Folder</label>
+        <input class="mock-input @(_destError is not null ? "input-error" : string.Empty)"
+               type="text"
+               @bind="_destFolder"
+               @bind:event="oninput" />
+        @if (_destError is not null)
+        {
+            <div class="field-error">✖ @_destError</div>
+        }
+    </div>
+
+    <!-- File Extensions -->
+    <div class="form-group">
+        <label>File Extensions</label>
+        <div class="chip-list" style="margin-bottom:0.5rem;">
+            @foreach (string ext in _extensions)
+            {
+                <span class="chip">
+                    @ext
+                    <span class="chip-x" @onclick="() => RemoveExtension(ext)" title="Remove @ext" role="button" tabindex="0">×</span>
+                </span>
+            }
+        </div>
+        <div class="add-row" style="max-width:240px;">
+            <input class="mock-input narrow"
+                   type="text"
+                   placeholder="ext"
+                   @bind="_extInput"
+                   @bind:event="oninput"
+                   @onkeydown="OnExtKeyDown" />
+            <button class="btn-add"
+                    disabled="@string.IsNullOrWhiteSpace(_extInput)"
+                    @onclick="AddExtension">+ Add</button>
+        </div>
+        @if (_extError is not null)
+        {
+            <div class="field-error">✖ @_extError</div>
+        }
+    </div>
+
+    <!-- Concurrent Transfers -->
+    <div class="form-group">
+        <label>Concurrent Transfers</label>
+        <div class="days-row">
+            <span>Process up to</span>
+            <input class="mock-input" type="number" min="1" max="10" style="flex:0 0 70px;text-align:center;"
+                   @bind="_concurrentTransfers" />
+            <span>files simultaneously</span>
+        </div>
+    </div>
+
+    <!-- History Retention -->
+    <div class="form-group">
+        <label>History Retention</label>
+        <div class="days-row">
+            <span>Keep history for</span>
+            <input class="mock-input" type="number" min="1" max="365" style="flex:0 0 70px;text-align:center;"
+                   @bind="_retentionDays" />
+            <span>days</span>
+        </div>
+    </div>
+
+    <div>
+        <button class="btn-save" disabled="@(_saveState == SaveState.Saving)" @onclick="SaveAsync">
+            @switch (_saveState)
+            {
+                case SaveState.Saving:
+                    <span>Saving…</span>
+                    break;
+                case SaveState.Saved:
+                    <span style="color:#4ade80;">Saved ✔</span>
+                    break;
+                case SaveState.Failed:
+                    <span style="color:#f87171;">Failed ✖</span>
+                    break;
+                default:
+                    <span>Save Settings</span>
+                    break;
+            }
+        </button>
+        @if (_saveError is not null)
+        {
+            <div class="field-error" style="margin-top:0.5rem;">✖ @_saveError</div>
+        }
+    </div>
+</div>
+
+@code {
+    private List<string> _monitoredFolders = [];
+    private string _destFolder = string.Empty;
+    private List<string> _extensions = [];
+    private int _concurrentTransfers = 2;
+    private int _retentionDays = 3;
+
+    private string _folderInput = string.Empty;
+    private string? _folderInputError;
+    private string? _destError;
+    private string _extInput = string.Empty;
+    private string? _extError;
+    private string? _saveError;
+
+    private enum SaveState { Normal, Saving, Saved, Failed }
+    private SaveState _saveState = SaveState.Normal;
+
+    protected override void OnInitialized()
+    {
+        AppSettings current = Config.Current;
+        _monitoredFolders = Config.GetMonitoredFolders();
+        _destFolder = current.DestinationFolder;
+        _extensions = Config.GetExtensions();
+        _concurrentTransfers = current.ConcurrentTransfers;
+        _retentionDays = current.HistoryRetentionDays;
+    }
+
+    private void OnFolderKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter") AddFolder();
+        else ValidateFolderInput();
+    }
+
+    private void ValidateFolderInput()
+    {
+        if (string.IsNullOrWhiteSpace(_folderInput))
+        {
+            _folderInputError = null;
+            return;
+        }
+        if (_monitoredFolders.Contains(_folderInput, StringComparer.OrdinalIgnoreCase))
+        {
+            _folderInputError = "Folder already in the list.";
+            return;
+        }
+        string? err = AppConfigService.ValidateFolderAccess(_folderInput);
+        _folderInputError = err;
+    }
+
+    private void AddFolder()
+    {
+        ValidateFolderInput();
+        if (_folderInputError is not null || string.IsNullOrWhiteSpace(_folderInput)) return;
+        _monitoredFolders.Add(_folderInput.Trim());
+        _folderInput = string.Empty;
+        _folderInputError = null;
+    }
+
+    private void RemoveFolder(string folder) => _monitoredFolders.Remove(folder);
+
+    private void OnExtKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter") AddExtension();
+    }
+
+    private void AddExtension()
+    {
+        _extError = null;
+        string normalised = _extInput.TrimStart('.').ToLowerInvariant().Trim();
+        if (string.IsNullOrWhiteSpace(normalised)) return;
+        if (_extensions.Contains(normalised))
+        {
+            _extError = $"Extension '{normalised}' is already in the list.";
+            return;
+        }
+        _extensions.Add(normalised);
+        _extInput = string.Empty;
+    }
+
+    private void RemoveExtension(string ext)
+    {
+        if (_extensions.Count <= 1) return; // Always retain at least one
+        _extensions.Remove(ext);
+    }
+
+    private async Task SaveAsync()
+    {
+        _saveError = null;
+        _destError = null;
+
+        string? destValidation = AppConfigService.ValidateFolderAccess(_destFolder);
+        if (destValidation is not null)
+        {
+            _destError = destValidation;
+            return;
+        }
+
+        _saveState = SaveState.Saving;
+
+        AppSettings settings = new()
+        {
+            Id = 1,
+            MonitoredFoldersJson = JsonSerializer.Serialize(_monitoredFolders),
+            DestinationFolder = _destFolder.Trim(),
+            ExtensionsJson = JsonSerializer.Serialize(_extensions),
+            ConcurrentTransfers = _concurrentTransfers,
+            HistoryRetentionDays = _retentionDays
+        };
+
+        string? error = await Config.SaveAsync(settings);
+
+        if (error is null)
+        {
+            _saveState = SaveState.Saved;
+            _ = Task.Delay(2000).ContinueWith(_ => InvokeAsync(() =>
+            {
+                _saveState = SaveState.Normal;
+                StateHasChanged();
+            }));
+        }
+        else
+        {
+            _saveState = SaveState.Failed;
+            _saveError = error;
+            _ = Task.Delay(3000).ContinueWith(_ => InvokeAsync(() =>
+            {
+                _saveState = SaveState.Normal;
+                StateHasChanged();
+            }));
+        }
+    }
+}

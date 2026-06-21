@@ -1,0 +1,192 @@
+@page "/history"
+@rendermode InteractiveServer
+@inject IDbContextFactory<AppDbContext> DbFactory
+@inject MonitorStateService State
+@inject IJSRuntime JS
+@implements IDisposable
+@using Microsoft.EntityFrameworkCore
+@using VideoFileMonitor.Data
+@using VideoFileMonitor.Data.Models
+
+<PageTitle>History — Video File Monitor</PageTitle>
+
+<h1 class="page-heading">History</h1>
+<p class="page-sub">Last @_retentionDays day@(_retentionDays == 1 ? "" : "s") of completed operations</p>
+
+<div class="panel">
+    <div class="panel-header">
+        <span class="panel-title">
+            Completed
+            <span style="color:#444;font-weight:400;text-transform:none;letter-spacing:0;font-size:0.72rem;">
+                @_filtered.Count entries@(string.IsNullOrEmpty(_search) ? "" : $" (filtered from {_entries.Count})")
+            </span>
+        </span>
+        <div style="display:flex;align-items:center;gap:0.5rem;">
+            <input class="search-box" type="search" placeholder="Search file name…"
+                   @bind="Search" @bind:event="oninput" />
+            <button class="btn-export" @onclick="ExportJsonAsync">Export JSON</button>
+            <button class="btn-clear" @onclick="() => _showClearDialog = true">Clear History</button>
+        </div>
+    </div>
+    <div class="panel-body" style="padding:0;">
+        @if (_filtered.Count == 0)
+        {
+            <div style="padding:1rem;"><span class="empty-state">@(string.IsNullOrEmpty(_search) ? "No history entries." : "No entries match your search.")</span></div>
+        }
+        else
+        {
+            <table class="h-table">
+                <thead>
+                    <tr>
+                        <th style="width:28px;padding-left:0.8rem;"></th>
+                        <th>File</th>
+                        <th>Action</th>
+                        <th>Destination / Note</th>
+                        <th>Size</th>
+                        <th>Timestamp</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (OperationHistory entry in _filtered)
+                    {
+                        <tr>
+                            <td style="padding-left:0.8rem;">
+                                @switch (entry.Action)
+                                {
+                                    case OperationAction.Moved:
+                                        <span class="h-check" aria-label="Moved">✔</span>
+                                        break;
+                                    case OperationAction.Deleted:
+                                        <span style="color:#f87171;font-size:0.9rem;" aria-label="Deleted">✖</span>
+                                        break;
+                                    case OperationAction.Error:
+                                        <span style="color:#facc15;font-size:0.9rem;" aria-label="Error">⚠</span>
+                                        break;
+                                }
+                            </td>
+                            <td>
+                                <div style="@(entry.Action != OperationAction.Moved ? "color:#f87171;" : "")">@entry.FileName</div>
+                                <div class="h-src-sub">@entry.SourcePath</div>
+                            </td>
+                            <td>
+                                @switch (entry.Action)
+                                {
+                                    case OperationAction.Moved:
+                                        <span class="action-moved">MOVED</span>
+                                        break;
+                                    case OperationAction.Deleted:
+                                        <span class="action-deleted">DELETED</span>
+                                        break;
+                                    case OperationAction.Error:
+                                        <span class="action-error">ERROR</span>
+                                        break;
+                                }
+                            </td>
+                            <td>
+                                @if (entry.Action == OperationAction.Moved)
+                                {
+                                    @entry.DestinationPath
+                                }
+                                else
+                                {
+                                    <span style="color:@(entry.Action == OperationAction.Error ? "#888" : "#555");">@entry.Note</span>
+                                }
+                            </td>
+                            <td>@FormatBytes(entry.SizeBytes)</td>
+                            <td>@entry.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        }
+    </div>
+</div>
+
+<ConfirmDialog Visible="_showClearDialog"
+               Title="Clear History"
+               ConfirmLabel="Delete All"
+               OnConfirm="ClearHistoryAsync"
+               OnCancel="() => _showClearDialog = false">
+    <BodyContent>
+        This will permanently delete all <strong style="color:#ccc;">@_entries.Count history entries</strong>.
+        This cannot be undone.
+    </BodyContent>
+</ConfirmDialog>
+
+@code {
+    private List<OperationHistory> _entries = [];
+    private List<OperationHistory> _filtered = [];
+    private string _search = string.Empty;
+    private int _retentionDays = 3;
+    private bool _showClearDialog;
+
+    private string Search
+    {
+        get => _search;
+        set
+        {
+            _search = value;
+            ApplyFilter();
+        }
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        State.TransfersChanged += OnTransfersChanged;
+        await LoadAsync();
+    }
+
+    private void OnTransfersChanged()
+    {
+        // A transfer just completed — reload history from DB
+        InvokeAsync(async () =>
+        {
+            await LoadAsync();
+            StateHasChanged();
+        });
+    }
+
+    private async Task LoadAsync()
+    {
+        await using AppDbContext db = DbFactory.CreateDbContext();
+        _entries = await db.OperationHistory
+            .OrderByDescending(h => h.Timestamp)
+            .ToListAsync();
+        ApplyFilter();
+    }
+
+    private void ApplyFilter()
+    {
+        _filtered = string.IsNullOrEmpty(_search)
+            ? _entries
+            : _entries.Where(e => e.FileName.Contains(_search, StringComparison.OrdinalIgnoreCase)).ToList();
+    }
+
+    private async Task ClearHistoryAsync()
+    {
+        _showClearDialog = false;
+        await using AppDbContext db = DbFactory.CreateDbContext();
+        await db.OperationHistory.ExecuteDeleteAsync();
+        _entries = [];
+        _filtered = [];
+    }
+
+    private async Task ExportJsonAsync()
+    {
+        await JS.InvokeVoidAsync("open", "/monitor/history/json", "_blank");
+    }
+
+    private static string FormatBytes(long? bytes)
+    {
+        if (bytes is null) return "—";
+        if (bytes >= 1_073_741_824) return $"{bytes / 1_073_741_824.0:0.#} GB";
+        if (bytes >= 1_048_576) return $"{bytes / 1_048_576.0:0.#} MB";
+        if (bytes >= 1024) return $"{bytes / 1024.0:0.#} KB";
+        return $"{bytes} B";
+    }
+
+    public void Dispose()
+    {
+        State.TransfersChanged -= OnTransfersChanged;
+    }
+}

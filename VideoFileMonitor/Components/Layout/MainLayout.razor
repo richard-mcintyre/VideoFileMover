@@ -1,0 +1,38 @@
+﻿@inherits LayoutComponentBase
+@inject NavigationManager Nav
+
+<div class="app-shell">
+    <div class="topbar">
+        <div class="app-logo">
+            <svg class="icon-svg" viewBox="0 0 24 24">
+                <rect x="2" y="3" width="20" height="14" rx="2"/>
+                <line x1="12" y1="17" x2="12" y2="21" stroke-linecap="round"/>
+                <line x1="8" y1="21" x2="16" y2="21" stroke-linecap="round"/>
+                <polygon points="10,7 10,15 17,11" fill="currentColor" stroke="none"/>
+            </svg>
+            VIDEO FILE MONITOR
+        </div>
+        <div class="status-pill">
+            <div class="status-dot"></div>
+            Service Running
+        </div>
+    </div>
+    <div class="shell-body">
+        <Sidebar />
+        <main class="main-content">
+            @Body
+        </main>
+    </div>
+</div>
+
+@code {
+    protected override void OnInitialized()
+    {
+        // Redirect bare /monitor root to /monitor/transfers
+        string path = Nav.ToBaseRelativePath(Nav.Uri);
+        if (string.IsNullOrEmpty(path))
+        {
+            Nav.NavigateTo("/monitor/transfers", replace: true);
+        }
+    }
+}

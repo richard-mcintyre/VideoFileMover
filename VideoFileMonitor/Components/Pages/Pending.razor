@@ -1,0 +1,105 @@
+@page "/pending"
+@rendermode InteractiveServer
+@inject IDbContextFactory<AppDbContext> DbFactory
+@inject PendingRetryService RetryService
+@implements IDisposable
+@using Microsoft.EntityFrameworkCore
+@using VideoFileMonitor.Data
+@using VideoFileMonitor.Data.Models
+@using VideoFileMonitor.Services
+
+<PageTitle>Pending / Retrying — Video File Monitor</PageTitle>
+
+<h1 class="page-heading">Pending / Retrying</h1>
+<p class="page-sub">@(_pendingFiles.Count == 1 ? "1 file waiting" : $"{_pendingFiles.Count} files waiting") to be released by another application</p>
+
+<div class="panel">
+    <div class="panel-header">
+        <span class="panel-title">Waiting for File Release</span>
+        <span class="panel-count">@(_pendingFiles.Count > 0 ? $"Next retry in: {_countdown} s" : "")</span>
+    </div>
+    <div class="panel-body">
+        @if (_pendingFiles.Count == 0)
+        {
+            <span class="empty-state">No files currently pending.</span>
+        }
+        else
+        {
+            @foreach (PendingFile pf in _pendingFiles)
+            {
+                <div class="pending-row">
+                    <div>
+                        <div class="pending-file">@Path.GetFileName(pf.SourcePath)</div>
+                        <div class="pending-path">@pf.SourcePath</div>
+                        <div class="pending-meta">
+                            First seen: @RelativeTime(pf.FirstSeen)
+                            &nbsp;·&nbsp;
+                            Destination: @pf.DestinationPath
+                            &nbsp;·&nbsp;
+                            Retries: @pf.RetryCount
+                        </div>
+                    </div>
+                    <div class="pending-right">
+                        <span class="m-badge m-badge-yellow">⏳ WAITING</span>
+                    </div>
+                </div>
+            }
+        }
+    </div>
+</div>
+
+<div class="panel info-panel">
+    <div class="panel-body">
+        <span style="font-size:0.78rem;color:#555;">
+            Files pending for more than <strong style="color:#777;">24 hours</strong>
+            are automatically removed and logged as an error in History.
+        </span>
+    </div>
+</div>
+
+@code {
+    private List<PendingFile> _pendingFiles = [];
+    private int _countdown;
+    private System.Threading.Timer? _tickTimer;
+    private System.Threading.Timer? _refreshTimer;
+
+    protected override async Task OnInitializedAsync()
+    {
+        _countdown = Math.Max(0, (int)(RetryService.NextRetryAt - DateTime.UtcNow).TotalSeconds);
+        await LoadAsync();
+
+        _tickTimer = new System.Threading.Timer(_ => InvokeAsync(TickAsync), null,
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+
+        _refreshTimer = new System.Threading.Timer(_ => InvokeAsync(LoadAsync), null,
+            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+    }
+
+    private async Task LoadAsync()
+    {
+        await using AppDbContext db = DbFactory.CreateDbContext();
+        _pendingFiles = await db.PendingFiles.OrderBy(p => p.FirstSeen).ToListAsync();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task TickAsync()
+    {
+        _countdown = Math.Max(0, (int)(RetryService.NextRetryAt - DateTime.UtcNow).TotalSeconds);
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private static string RelativeTime(DateTime utc)
+    {
+        TimeSpan diff = DateTime.UtcNow - utc;
+        if (diff.TotalMinutes < 1) return "just now";
+        if (diff.TotalHours < 1) return $"{(int)diff.TotalMinutes} minute{((int)diff.TotalMinutes == 1 ? "" : "s")} ago";
+        if (diff.TotalDays < 1) return $"{(int)diff.TotalHours} hour{((int)diff.TotalHours == 1 ? "" : "s")} ago";
+        return $"{(int)diff.TotalDays} day{((int)diff.TotalDays == 1 ? "" : "s")} ago";
+    }
+
+    public void Dispose()
+    {
+        _tickTimer?.Dispose();
+        _refreshTimer?.Dispose();
+    }
+}

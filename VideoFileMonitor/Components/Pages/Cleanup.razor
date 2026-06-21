@@ -1,0 +1,167 @@
+@page "/cleanup"
+@rendermode InteractiveServer
+@inject AppConfigService Config
+@using VideoFileMonitor.Services
+
+<PageTitle>Orphan Folders — Video File Monitor</PageTitle>
+
+<h1 class="page-heading">Orphan Folders</h1>
+<p class="page-sub">
+    Subfolders inside your monitored source locations that are either completely empty
+    or contain only file types not in your configured extension list — these will never
+    be picked up for transfer.
+</p>
+
+<div class="panel">
+    <div class="panel-header">
+        <span class="panel-title">Unrecognised Subfolders</span>
+        <div style="display:flex;align-items:center;gap:0.75rem;">
+            <span class="panel-count">@_folders.Count found</span>
+            @if (_folders.Count > 0)
+            {
+                <button class="btn-add" @onclick="DeleteAllAsync" disabled="@_working">
+                    @if (_working)
+                    {
+                        <span>Deleting…</span>
+                    }
+                    else
+                    {
+                        <span>Delete All</span>
+                    }
+                </button>
+            }
+        </div>
+    </div>
+    <div class="panel-body">
+        @if (_folders.Count == 0)
+        {
+            <span class="empty-state">No orphan subfolders detected.</span>
+        }
+        else
+        {
+            @foreach (OrphanFolder f in _folders)
+            {
+                <div class="pending-row">
+                    <div>
+                        <div class="pending-file">@Path.GetFileName(f.Path)</div>
+                        <div class="pending-path">@f.Path</div>
+                    </div>
+                    <div class="pending-right" style="display:flex;align-items:center;gap:0.6rem;">
+                        @if (f.Reason == OrphanReason.Empty)
+                        {
+                            <span class="m-badge m-badge-yellow">EMPTY</span>
+                        }
+                        else
+                        {
+                            <span class="m-badge m-badge-red">NO MATCHING FILES</span>
+                        }
+                        <button class="btn-clear" @onclick="() => DeleteOneAsync(f)" disabled="@_working">Delete</button>
+                    </div>
+                </div>
+            }
+        }
+    </div>
+</div>
+
+@if (!string.IsNullOrEmpty(_statusMessage))
+{
+    <p class="page-sub" style="margin-top:0.5rem;">@_statusMessage</p>
+}
+
+@code {
+    private enum OrphanReason { Empty, NoMatchingFiles }
+
+    private sealed record OrphanFolder(string Path, OrphanReason Reason);
+
+    private List<OrphanFolder> _folders = [];
+    private bool _working;
+    private string _statusMessage = string.Empty;
+
+    protected override void OnInitialized() => Scan();
+
+    private void Scan()
+    {
+        List<string> monitoredFolders = Config.GetMonitoredFolders();
+        List<string> extensions = Config.GetExtensions();
+        List<OrphanFolder> results = [];
+
+        foreach (string root in monitoredFolders)
+        {
+            if (!Directory.Exists(root)) continue;
+
+            foreach (string sub in Directory.EnumerateDirectories(root))
+            {
+                string[] files = Directory.GetFiles(sub, "*", SearchOption.TopDirectoryOnly);
+
+                if (files.Length == 0)
+                {
+                    results.Add(new OrphanFolder(sub, OrphanReason.Empty));
+                }
+                else
+                {
+                    bool hasMatch = files.Any(f =>
+                        extensions.Contains(
+                            System.IO.Path.GetExtension(f).TrimStart('.').ToLowerInvariant()));
+
+                    if (!hasMatch)
+                        results.Add(new OrphanFolder(sub, OrphanReason.NoMatchingFiles));
+                }
+            }
+        }
+
+        _folders = results;
+    }
+
+    private async Task DeleteOneAsync(OrphanFolder f)
+    {
+        _working = true;
+        _statusMessage = string.Empty;
+        await InvokeAsync(StateHasChanged);
+
+        try
+        {
+            Directory.Delete(f.Path, true);
+            _statusMessage = $"Deleted {Path.GetFileName(f.Path)}.";
+        }
+        catch (Exception ex)
+        {
+            _statusMessage = $"Could not delete {Path.GetFileName(f.Path)}: {ex.Message}";
+        }
+
+        _working = false;
+        Scan();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task DeleteAllAsync()
+    {
+        _working = true;
+        _statusMessage = string.Empty;
+        await InvokeAsync(StateHasChanged);
+
+        int deleted = 0;
+        int failed = 0;
+
+        foreach (OrphanFolder f in _folders.ToList())
+        {
+            try
+            {
+                Directory.Delete(f.Path, true);
+                deleted++;
+            }
+            catch
+            {
+                failed++;
+            }
+        }
+
+        _working = false;
+        Scan();
+
+        _statusMessage = failed == 0
+            ? $"Deleted {deleted} folder{(deleted == 1 ? "" : "s")}."
+            : $"Deleted {deleted} folder{(deleted == 1 ? "" : "s")}; {failed} could not be removed.";
+
+        await InvokeAsync(StateHasChanged);
+    }
+}

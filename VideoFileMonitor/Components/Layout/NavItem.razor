@@ -1,0 +1,59 @@
+@inject NavigationManager Nav
+@using VideoFileMonitor.Services
+@implements IDisposable
+
+<div class="nav-item @(IsActive ? "active" : string.Empty)"
+     title="@Label"
+     aria-label="@Label"
+     @onclick="Navigate"
+     role="button"
+     tabindex="0"
+     @onkeydown="OnKeyDown">
+    <SvgIcon Name="@Icon" />
+    @if (Badge > 0)
+    {
+        <span class="nav-badge" aria-label="@Badge items">@Badge</span>
+    }
+    <span class="nav-tooltip" aria-hidden="true">@Label</span>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public string Href { get; set; } = string.Empty;
+    [Parameter, EditorRequired] public string Icon { get; set; } = string.Empty;
+    [Parameter, EditorRequired] public string Label { get; set; } = string.Empty;
+    [Parameter] public int Badge { get; set; }
+
+    private bool IsActive
+    {
+        get
+        {
+            string relative = Nav.ToBaseRelativePath(Nav.Uri).TrimStart('/');
+            return string.Equals(relative, Href, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    protected override void OnInitialized()
+    {
+        Nav.LocationChanged += OnLocationChanged;
+    }
+
+    private void OnLocationChanged(object? sender, Microsoft.AspNetCore.Components.Routing.LocationChangedEventArgs e)
+    {
+        InvokeAsync(StateHasChanged);
+    }
+
+    private void Navigate() => Nav.NavigateTo(Href);
+
+    private void OnKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key is "Enter" or " ")
+        {
+            Nav.NavigateTo(Href);
+        }
+    }
+
+    public void Dispose()
+    {
+        Nav.LocationChanged -= OnLocationChanged;
+    }
+}

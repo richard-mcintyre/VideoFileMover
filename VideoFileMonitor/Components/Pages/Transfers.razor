@@ -1,0 +1,209 @@
+@page "/transfers"
+@rendermode InteractiveServer
+@inject MonitorStateService State
+@inject FileProcessingService Processor
+@inject IDbContextFactory<AppDbContext> DbFactory
+@implements IDisposable
+@using Microsoft.EntityFrameworkCore
+@using VideoFileMonitor.Data
+@using VideoFileMonitor.Data.Models
+@using VideoFileMonitor.Services
+
+<PageTitle>Active Transfers — Video File Monitor</PageTitle>
+
+<h1 class="page-heading">Active Transfers</h1>
+<p class="page-sub">@SubText</p>
+
+<div class="panel">
+    <div class="panel-header">
+        <span class="panel-title">In Progress</span>
+        <span class="panel-count">@_transfers.Count file@(_transfers.Count == 1 ? "" : "s")</span>
+    </div>
+    <div class="panel-body">
+        @if (_transfers.Count == 0)
+        {
+            <span class="empty-state">No transfers in progress. Files will appear here automatically when detected.</span>
+        }
+        else
+        {
+            @foreach (ActiveTransfer t in _transfers)
+            {
+                <div class="transfer-row">
+                    <div class="transfer-meta">
+                        <span class="transfer-name">@t.FileName</span>
+                        <div class="transfer-meta-right">
+                            @switch (t.Status)
+                            {
+                                case TransferStatus.Copying:
+                                    <span class="m-badge m-badge-cyan badge-btn" @onclick="() => Pause(t.Id)" title="Click to pause">COPYING</span>
+                                    break;
+                                case TransferStatus.Paused:
+                                    <span class="m-badge m-badge-yellow badge-btn" @onclick="() => Resume(t.Id)" title="Click to resume">PAUSED</span>
+                                    break;
+                                case TransferStatus.Queued:
+                                    <span class="m-badge m-badge-yellow">QUEUED</span>
+                                    break;
+                                case TransferStatus.RwHold:
+                                    <span class="m-badge m-badge-red">R/W HOLD</span>
+                                    break;
+                            }
+                        </div>
+                    </div>
+                    <div class="transfer-paths">@t.SourcePath &nbsp;→&nbsp; @t.DestinationPath</div>
+
+                    @if (t.Status == TransferStatus.RwHold)
+                    {
+                        <div class="rw-hold-message">⚠ @t.ErrorMessage</div>
+                        <button class="btn-retry" @onclick="() => Retry(t.Id)" aria-label="Retry @t.FileName">Retry</button>
+                    }
+                    else
+                    {
+                        <div class="progress-track">
+                            <div class="progress-fill"
+                                 style="width:@ProgressPercent(t)%"
+                                 role="progressbar"
+                                 aria-valuenow="@t.BytesCopied"
+                                 aria-valuemax="@t.TotalBytes"
+                                 aria-label="@t.FileName copy progress"></div>
+                        </div>
+                        <div class="progress-info">
+                            @if (t.Status == TransferStatus.Queued)
+                            {
+                                <span style="color:#555;">Waiting for current transfer to finish…</span>
+                                <span></span>
+                            }
+                            else
+                            {
+                                <span>@ProgressPercent(t)%</span>
+                                <span class="progress-info-right">
+                                    <span class="progress-bytes">@FormatBytes(t.BytesCopied) / @FormatBytes(t.TotalBytes)</span>
+                                    <span class="progress-rate-sep">&nbsp;·&nbsp;</span>
+                                    <span class="progress-rate">@FormatRate(t)</span>
+                                </span>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+        }
+    </div>
+</div>
+
+@if (_pendingFiles.Count > 0)
+{
+    <div class="panel" style="margin-top:1.5rem;">
+        <div class="panel-header">
+            <span class="panel-title">Pending (Awaiting File Release)</span>
+            <span class="panel-count">@_pendingFiles.Count file@(_pendingFiles.Count == 1 ? "" : "s")</span>
+        </div>
+        <div class="panel-body">
+            @foreach (PendingFile pf in _pendingFiles)
+            {
+                <div class="transfer-row">
+                    <div class="transfer-meta">
+                        <span class="transfer-name">@Path.GetFileName(pf.SourcePath)</span>
+                        <div class="transfer-meta-right">
+                            <span class="m-badge m-badge-yellow">⏳ WAITING</span>
+                        </div>
+                    </div>
+                    <div class="transfer-paths">@pf.SourcePath &nbsp;→&nbsp; @pf.DestinationPath</div>
+                    <div class="progress-info">
+                        <span style="color:#555;">Waiting for file to be released · Retries: @pf.RetryCount</span>
+                        <span></span>
+                    </div>
+                </div>
+            }
+        </div>
+    </div>
+}
+
+@code {
+    private IReadOnlyList<ActiveTransfer> _transfers = [];
+    private List<PendingFile> _pendingFiles = [];
+    private System.Threading.Timer? _refreshTimer;
+
+    private string SubText
+    {
+        get
+        {
+            int total = _transfers.Count + _pendingFiles.Count;
+            if (total == 0) return "No files currently transferring.";
+            List<string> parts = [];
+            if (_transfers.Count > 0) parts.Add($"{_transfers.Count} transferring or queued");
+            if (_pendingFiles.Count > 0) parts.Add($"{_pendingFiles.Count} pending");
+            return string.Join(", ", parts);
+        }
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        State.TransfersChanged += OnTransfersChanged;
+        _transfers = State.GetTransfers();
+        await LoadPendingAsync();
+        _refreshTimer = new System.Threading.Timer(_ => InvokeAsync(RefreshAsync), null,
+            TimeSpan.FromMilliseconds(500), TimeSpan.FromMilliseconds(500));
+    }
+
+    private void OnTransfersChanged()
+    {
+        // Only refresh the list reference; the timer drives the actual re-render
+        _transfers = State.GetTransfers();
+    }
+
+    private async Task RefreshAsync()
+    {
+        _transfers = State.GetTransfers();
+        await LoadPendingAsync();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task LoadPendingAsync()
+    {
+        // Get source paths already in the active transfer list so we don't duplicate
+        HashSet<string> activePaths = _transfers
+            .Select(t => t.SourcePath)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        await using AppDbContext db = DbFactory.CreateDbContext();
+        List<PendingFile> all = await db.PendingFiles.OrderBy(p => p.FirstSeen).ToListAsync();
+        _pendingFiles = all.Where(p => !activePaths.Contains(p.SourcePath)).ToList();
+    }
+
+    private void Retry(Guid id) => Processor.RetryTransfer(id);
+    private void Pause(Guid id) => Processor.PauseTransfer(id);
+    private void Resume(Guid id) => Processor.ResumeTransfer(id);
+
+    private static double ProgressPercent(ActiveTransfer t)
+    {
+        if (t.TotalBytes <= 0) return 0;
+        return Math.Round((double)t.BytesCopied / t.TotalBytes * 100, 1);
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes >= 1_073_741_824) return $"{bytes / 1_073_741_824.0:0.#} GB";
+        if (bytes >= 1_048_576) return $"{bytes / 1_048_576.0:0.#} MB";
+        if (bytes >= 1024) return $"{bytes / 1024.0:0.#} KB";
+        return $"{bytes} B";
+    }
+
+    private static string FormatRate(ActiveTransfer t)
+    {
+        if (t.Status == TransferStatus.Paused)
+            return t.FrozenRateDisplay ?? string.Empty;
+        if (t.StartedAt is null || t.BytesCopied <= 0) return "";
+        double seconds = (DateTime.UtcNow - t.StartedAt.Value).TotalSeconds;
+        if (seconds < 0.5) return "";
+        double bytesPerSec = t.BytesCopied / seconds;
+        if (bytesPerSec >= 1_073_741_824) return $"{bytesPerSec / 1_073_741_824.0:0.#} GB/s";
+        if (bytesPerSec >= 1_048_576) return $"{bytesPerSec / 1_048_576.0:0.#} MB/s";
+        if (bytesPerSec >= 1024) return $"{bytesPerSec / 1024.0:0.#} KB/s";
+        return $"{bytesPerSec:0} B/s";
+    }
+
+    public void Dispose()
+    {
+        State.TransfersChanged -= OnTransfersChanged;
+        _refreshTimer?.Dispose();
+    }
+}

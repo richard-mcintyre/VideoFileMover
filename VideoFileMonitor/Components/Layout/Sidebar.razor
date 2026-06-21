@@ -1,0 +1,79 @@
+@inject MonitorStateService State
+@inject NavigationManager Nav
+@inject IDbContextFactory<AppDbContext> DbFactory
+@inject MultiFileQueueService MultiFileQueue
+@implements IDisposable
+@using Microsoft.EntityFrameworkCore
+@using VideoFileMonitor.Data
+@using VideoFileMonitor.Services
+
+<nav class="sidebar" aria-label="Main navigation">
+
+    <div class="nav-group">
+        <NavItem Href="transfers" Icon="upload"    Label="Active Transfers"    Badge="@_activeCount" />
+        <NavItem Href="pending"   Icon="clock"     Label="Pending / Retrying"  Badge="@_pendingCount" />
+        <NavItem Href="multifile" Icon="files"     Label="Multiple Files"      Badge="@_multiFileCount" />
+        <NavItem Href="history"   Icon="history"   Label="History" />
+    </div>
+
+    <div class="nav-divider"></div>
+
+    <div class="nav-group">
+        <NavItem Href="cleanup"   Icon="folder-x"  Label="Orphan Folders" />
+    </div>
+
+    <div class="nav-spacer"></div>
+
+    <div class="nav-divider"></div>
+
+    <NavItem Href="settings" Icon="settings" Label="Settings" />
+</nav>
+
+@code {
+    private int _activeCount;
+    private int _pendingCount;
+    private int _multiFileCount;
+    private System.Threading.Timer? _pendingTimer;
+
+    protected override async Task OnInitializedAsync()
+    {
+        State.TransfersChanged += OnTransfersChanged;
+        MultiFileQueue.QueueChanged += OnMultiFileQueueChanged;
+        _activeCount = State.ActiveCount;
+        _pendingCount = await GetPendingCountAsync();
+        _multiFileCount = MultiFileQueue.Count;
+        _pendingTimer = new System.Threading.Timer(_ => InvokeAsync(RefreshPendingCountAsync), null,
+            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+    }
+
+    private void OnTransfersChanged()
+    {
+        _activeCount = State.ActiveCount;
+        InvokeAsync(StateHasChanged);
+    }
+
+    private void OnMultiFileQueueChanged()
+    {
+        _multiFileCount = MultiFileQueue.Count;
+        InvokeAsync(StateHasChanged);
+    }
+
+    private async Task RefreshPendingCountAsync()
+    {
+        _pendingCount = await GetPendingCountAsync();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task<int> GetPendingCountAsync()
+    {
+        await using AppDbContext db = DbFactory.CreateDbContext();
+        return await db.PendingFiles.CountAsync();
+    }
+
+    public void Dispose()
+    {
+        State.TransfersChanged -= OnTransfersChanged;
+        MultiFileQueue.QueueChanged -= OnMultiFileQueueChanged;
+        _pendingTimer?.Dispose();
+    }
+}

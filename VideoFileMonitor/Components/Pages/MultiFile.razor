@@ -1,0 +1,131 @@
+@page "/multifile"
+@rendermode InteractiveServer
+@inject MultiFileQueueService MultiFileQueue
+@inject FileWatcherService Watcher
+@implements IDisposable
+@using VideoFileMonitor.Services
+
+<PageTitle>Multiple Files Detected — Video File Monitor</PageTitle>
+
+<h1 class="page-heading">Multiple Files Detected</h1>
+<p class="page-sub">
+    @(_totalCount == 1 ? "1 file" : $"{_totalCount} files") held for review —
+    subfolders containing more than one matching file are not transferred automatically.
+</p>
+
+@if (_groups.Count == 0)
+{
+    <div class="panel">
+        <div class="panel-body">
+            <span class="empty-state">No multi-file subfolders detected. Files will appear here when a source subfolder contains more than one matching file.</span>
+        </div>
+    </div>
+}
+else
+{
+    @foreach (SubfolderGroup group in _groups)
+    {
+        <div class="panel" style="margin-bottom:1.25rem;">
+            <div class="panel-header">
+                <span class="panel-title">@Path.GetFileName(group.SubfolderPath)</span>
+                <div style="display:flex;align-items:center;gap:0.75rem;">
+                    <span class="panel-count">@group.Files.Count file@(group.Files.Count == 1 ? "" : "s")</span>
+                    <button class="btn-dismiss-all" @onclick="() => DismissSubfolder(group.SubfolderPath)">Dismiss all</button>
+                    <button class="btn-process-all" @onclick="() => ProcessSubfolder(group)">Process all</button>
+                </div>
+            </div>
+            <div class="panel-body">
+                <div class="pending-path" style="margin-bottom:0.5rem;">@group.SubfolderPath</div>
+                @foreach (MultiFileQueueEntry entry in group.Files)
+                {
+                    <div class="pending-row">
+                        <div>
+                            <div class="pending-file">@Path.GetFileName(entry.SourcePath)</div>
+                            <div class="pending-meta">
+                                Detected: @RelativeTime(entry.DetectedAt)
+                                &nbsp;·&nbsp;
+                                Destination: @entry.DestinationPath
+                            </div>
+                        </div>
+                        <div class="pending-right" style="display:flex;align-items:center;gap:0.6rem;">
+                            <button class="btn-dismiss" @onclick="() => Dismiss(entry.SourcePath)">Dismiss</button>
+                            <button class="btn-process" @onclick="() => Process(entry)">Transfer</button>
+                        </div>
+                    </div>
+                }
+            </div>
+        </div>
+    }
+}
+
+@code {
+    private List<SubfolderGroup> _groups = [];
+    private int _totalCount;
+
+    protected override void OnInitialized()
+    {
+        MultiFileQueue.QueueChanged += OnQueueChanged;
+        Refresh();
+    }
+
+    private void OnQueueChanged()
+    {
+        InvokeAsync(() => { Refresh(); StateHasChanged(); });
+    }
+
+    private void Refresh()
+    {
+        List<MultiFileQueueEntry> all = MultiFileQueue.GetAll();
+        _groups = all
+            .GroupBy(e => e.SubfolderPath, StringComparer.OrdinalIgnoreCase)
+            .Select(g => new SubfolderGroup { SubfolderPath = g.Key, Files = [.. g] })
+            .OrderBy(g => g.SubfolderPath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        _totalCount = all.Count;
+    }
+
+    private void Dismiss(string sourcePath)
+    {
+        MultiFileQueue.Remove(sourcePath);
+    }
+
+    private void DismissSubfolder(string subfolderPath)
+    {
+        MultiFileQueue.RemoveSubfolder(subfolderPath);
+    }
+
+    private void Process(MultiFileQueueEntry entry)
+    {
+        Watcher.EnqueueFromMultiFileQueue(entry.SourcePath, entry.DestinationPath, entry.SubfolderPath);
+    }
+
+    private void ProcessSubfolder(SubfolderGroup group)
+    {
+        // Snapshot the list before iterating since EnqueueFromMultiFileQueue modifies the queue
+        List<MultiFileQueueEntry> files = [.. group.Files];
+        foreach (MultiFileQueueEntry entry in files)
+        {
+            Watcher.EnqueueFromMultiFileQueue(entry.SourcePath, entry.DestinationPath, entry.SubfolderPath);
+        }
+    }
+
+    private static string RelativeTime(DateTime utc)
+    {
+        TimeSpan delta = DateTime.UtcNow - utc;
+        if (delta.TotalSeconds < 60) return "just now";
+        if (delta.TotalMinutes < 60) return $"{(int)delta.TotalMinutes}m ago";
+        if (delta.TotalHours < 24) return $"{(int)delta.TotalHours}h ago";
+        return $"{(int)delta.TotalDays}d ago";
+    }
+
+    public void Dispose()
+    {
+        MultiFileQueue.QueueChanged -= OnQueueChanged;
+    }
+
+    private sealed class SubfolderGroup
+    {
+        public string SubfolderPath { get; init; } = string.Empty;
+        public List<MultiFileQueueEntry> Files { get; init; } = [];
+    }
+}
